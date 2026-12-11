@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - Nethunter
+      - eas-oldcam
 
 jobs:
   build:
@@ -47,6 +47,8 @@ jobs:
           grep -q 'static_assert' include/linux/bug.h || sed -i '/#define _LINUX_BUG_H/a #define static_assert(expr, ...) _Static_assert(expr, "" __VA_ARGS__)' include/linux/bug.h
           grep -q '__nocfi' include/linux/compiler.h || sed -i '/#define __LINUX_COMPILER_H/a #define __nocfi' include/linux/compiler.h
           grep -q 'strncpy_from_user_nofault' include/linux/uaccess.h || echo '#define strncpy_from_user_nofault strncpy_from_user' >> include/linux/uaccess.h
+          grep -q 'copy_to_kernel_nofault' include/linux/uaccess.h || printf '#define copy_to_kernel_nofault probe_kernel_write\n#define copy_from_kernel_nofault probe_kernel_read\n' >> include/linux/uaccess.h
+          grep -q '__NR_reboot' arch/arm64/include/asm/unistd.h || sed -i '/#endif/i #include <uapi/asm/unistd.h>\n#ifndef __NR_reboot\n#define __NR_reboot 142\n#endif' arch/arm64/include/asm/unistd.h
           [ -f include/linux/build_bug.h ] || echo '#include <linux/bug.h>' > include/linux/build_bug.h
           [ -f include/linux/compiler_types.h ] || echo '#include <linux/compiler.h>' > include/linux/compiler_types.h
           [ -f include/linux/pgtable.h ] || echo '#include <asm/pgtable.h>' > include/linux/pgtable.h
@@ -55,8 +57,78 @@ jobs:
             [ -f "include/linux/sched/$h" ] || echo '#include <linux/sched.h>' > "include/linux/sched/$h"
           done
           sed -i '1i #include <linux/ratelimit.h>' drivers/kernelsu/feature/kernel_umount.c
+          sed -i '1i #include <asm/unistd.h>' drivers/kernelsu/hook/setuid_hook.c
+          sed -i 's/register_trace_prio_sys_enter(\([^,]*\), \([^,]*\), [^)]*)/register_trace_sys_enter(\1, \2)/g' drivers/kernelsu/hook/syscall_hook_manager.c
+          sed -i 's/unregister_trace_prio_sys_enter/unregister_trace_sys_enter/g' drivers/kernelsu/hook/syscall_hook_manager.c
 
-          # 3. Safe Backport cred.h & LSM Hook 4.4 (lsm_hook.c)
+          # 3. Direct Backport for patch_memory.c & file_wrapper.c
+          python3 - << 'EOF'
+          import re
+
+          with open("drivers/kernelsu/hook/arm64/patch_memory.c", "r") as f:
+              pm = f.read()
+          header_fix = """#include <asm/pgtable.h>
+          #include <asm/memory.h>
+          typedef pgd_t p4d_t;
+          #define p4d_offset(pgd, addr) (pgd)
+          #define p4d_none(p4d) (0)
+          #define p4d_bad(p4d) (0)
+          #define p4d_present(p4d) (1)
+          #define p4d_clear(p4d) do { } while (0)
+          #undef pud_offset
+          #define pud_offset(p4d, addr) ((pud_t *)(p4d))
+          #define __pte_to_phys(pte) ((phys_addr_t)pte_pfn(pte) << PAGE_SHIFT)
+          """
+          pm = header_fix + pm.replace('__flush_icache_range', 'flush_icache_range')
+          with open("drivers/kernelsu/hook/arm64/patch_memory.c", "w") as f:
+              f.write(pm)
+
+          with open("include/linux/fs.h", "r") as f:
+              fs_h = f.read()
+          fops_match = re.search(r'struct file_operations\s*\{(.*?)\};', fs_h, re.S)
+          fops_body = fops_match.group(1) if fops_match else ""
+
+          with open("drivers/kernelsu/infra/file_wrapper.c", "r") as f:
+              fw = f.read()
+
+          fw_backport = """#include <linux/module.h>
+          #include <linux/file.h>
+          #include <linux/mount.h>
+          typedef unsigned int __poll_t;
+          static inline int security_inode_init_security_anon(struct inode *inode, const struct qstr *name, const struct inode *context_inode)
+          {
+          \treturn 0;
+          }
+          static inline struct file *alloc_file_pseudo(struct inode *inode, struct vfsmount *mnt, const char *name, int flags, const struct file_operations *fops)
+          {
+          \tstruct path path;
+          \tstruct qstr this = QSTR_INIT(name, strlen(name));
+          \tpath.dentry = d_alloc_pseudo(mnt->mnt_sb, &this);
+          \tif (!path.dentry)
+          \t\treturn ERR_PTR(-ENOMEM);
+          \td_instantiate(path.dentry, inode);
+          \tpath.mnt = mntget(mnt);
+          \treturn alloc_file(&path, OPEN_FMODE(flags), fops);
+          }
+          """
+          fw = fw_backport + fw
+
+          unsupported = [
+              "iopoll", "mmap_supported_flags", "copy_file_range", "remap_file_range",
+              "fadvise", "uring_cmd", "uring_cmd_iopoll", "splice_write", "splice_read",
+              "setlease", "fallocate", "show_fdinfo", "get_unmapped_area", "check_flags",
+              "flock", "sendpage", "read_iter", "write_iter", "iterate_shared"
+          ]
+          for field in unsupported:
+              if not re.search(r'\b' + field + r'\b', fops_body):
+                  fw = re.sub(r'^\s*p->ops\.' + field + r'\s*=.*?;\s*$', '', fw, flags=re.M)
+                  fw = re.sub(r'static\s+[^;\{]*\bksu_wrapper_' + field + r'\b\s*\([^)]*\)\s*\{(?:[^{}]|\{[^{}]*\})*\}', '', fw, flags=re.S)
+
+          with open("drivers/kernelsu/infra/file_wrapper.c", "w") as f:
+              f.write(fw)
+          EOF
+
+          # 4. Safe Backport cred.h & LSM Hook 4.4 (lsm_hook.c)
           python3 - << 'EOF'
           with open("include/linux/cred.h", "r") as f:
               cred = f.read()
@@ -70,12 +142,21 @@ jobs:
           with open("drivers/kernelsu/hook/lsm_hook.c", "r") as f:
               code = f.read()
           code = code.replace('struct hlist_head', 'struct list_head')
+          code = code.replace('struct hlist_node', 'struct list_head')
+          code = code.replace('INIT_HLIST_NODE', 'INIT_LIST_HEAD')
+          code = code.replace('hlist_for_each_entry_safe', 'list_for_each_entry_safe')
+          code = code.replace('hlist_for_each_entry_rcu', 'list_for_each_entry_rcu')
+          code = code.replace('hlist_for_each_entry', 'list_for_each_entry')
+          code = code.replace('hlist_entry', 'list_entry')
           code = code.replace('hook->list.lsm = "ksu";', '')
+          code = code.replace('hook->list.head = head;', '/* 4.4: no head field */')
           code = code.replace('hook->list.list.pprev = &head->first;', 'list_add_tail_rcu(&hook->list.list, head);')
           code = code.replace('hlist_del_rcu(&hook->list.list);', 'list_del_rcu(&hook->list.list);')
           code = code.replace('hlist_del_rcu(&hook->list);', 'list_del_rcu(&hook->list);')
           code = code.replace('hlist_add_tail_rcu(&hook->list.list, head);', 'list_add_tail_rcu(&hook->list.list, head);')
           code = code.replace('hlist_add_tail_rcu(&hook->list, head);', 'list_add_tail_rcu(&hook->list, head);')
+          code = code.replace('if (head->first)', 'if (!list_empty(head))')
+          code = code.replace('head->first', 'head->next')
           code = code.replace('slot = (void **)&hook->list.head->first;', 'slot = (void **)&hook->list.list.next;')
           code = code.replace('slot = (void **)&hook->list.next;', 'slot = (void **)&hook->list.list.next;')
           code = code.replace('hook->list.head', '(&hook->list.list)')
@@ -88,6 +169,8 @@ jobs:
           cat << 'EOF' >> arch/arm64/configs/lavender-perf_defconfig
           CONFIG_KALLSYMS=y
           CONFIG_KALLSYMS_ALL=y
+          CONFIG_SECCOMP=y
+          CONFIG_SECCOMP_FILTER=y
           CONFIG_KSU=y
           EOF
 
@@ -95,10 +178,3 @@ jobs:
         run: |
           export PATH="$(pwd)/clang/bin:$PATH"
           make -j$(nproc) O=out ARCH=arm64 lavender-perf_defconfig
-          make -j$(nproc) O=out ARCH=arm64 \
-            CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            Image.gz-dtb
-
