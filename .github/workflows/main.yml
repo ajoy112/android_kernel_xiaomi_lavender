@@ -27,20 +27,61 @@ jobs:
           git clone --depth=1 "$CLANG_URL" clang
           git clone --depth=1 "$AK3_URL" anykernel
 
-      - name: Integrate FinaSU Driver
+      - name: Integrate FinaSU Driver & Backport 4.4
         run: |
           FINASU_URL="https://github.com""/LyraVoid/FinaSU.git"
           git clone --depth=1 "$FINASU_URL" finasu_src
           rm -rf KernelSU drivers/kernelsu
           cp -rL finasu_src/kernel drivers/kernelsu
           rm -rf finasu_src
+
+          # 1. Kconfig & Makefile integration
           sed -i 's/depends on KPROBES && EXT4_FS/depends on EXT4_FS/g' drivers/kernelsu/Kconfig
           sed -i 's/depends on DEBUG_KERNEL && KALLSYMS/depends on KALLSYMS/g' init/Kconfig
-          grep -q 'MODULE_IMPORT_NS' include/linux/module.h || echo '#define MODULE_IMPORT_NS(ns)' >> include/linux/module.h
-          grep -q 'syscall_fn_t' arch/arm64/include/asm/syscall.h || sed -i '/#define __ASM_SYSCALL_H/a typedef long (*syscall_fn_t)(const struct pt_regs *);' arch/arm64/include/asm/syscall.h
-          sed -i '1i #include <linux/ratelimit.h>' drivers/kernelsu/feature/kernel_umount.c
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           grep -q 'kernelsu/' drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+
+          # 2. Kernel 4.4 Header & Macro Backports
+          grep -q 'MODULE_IMPORT_NS' include/linux/module.h || echo '#define MODULE_IMPORT_NS(ns)' >> include/linux/module.h
+          grep -q 'syscall_fn_t' arch/arm64/include/asm/syscall.h || sed -i '/#define __ASM_SYSCALL_H/a typedef long (*syscall_fn_t)(const struct pt_regs *);' arch/arm64/include/asm/syscall.h
+          grep -q 'static_assert' include/linux/bug.h || sed -i '/#define _LINUX_BUG_H/a #define static_assert(expr, ...) _Static_assert(expr, "" __VA_ARGS__)' include/linux/bug.h
+          grep -q '__nocfi' include/linux/compiler.h || sed -i '/#define __LINUX_COMPILER_H/a #define __nocfi' include/linux/compiler.h
+          grep -q 'strncpy_from_user_nofault' include/linux/uaccess.h || echo '#define strncpy_from_user_nofault strncpy_from_user' >> include/linux/uaccess.h
+          [ -f include/linux/build_bug.h ] || echo '#include <linux/bug.h>' > include/linux/build_bug.h
+          [ -f include/linux/compiler_types.h ] || echo '#include <linux/compiler.h>' > include/linux/compiler_types.h
+          [ -f include/linux/pgtable.h ] || echo '#include <asm/pgtable.h>' > include/linux/pgtable.h
+          mkdir -p include/linux/sched
+          for h in task.h task_stack.h signal.h mm.h user.h clock.h cputime.h; do
+            [ -f "include/linux/sched/$h" ] || echo '#include <linux/sched.h>' > "include/linux/sched/$h"
+          done
+          sed -i '1i #include <linux/ratelimit.h>' drivers/kernelsu/feature/kernel_umount.c
+
+          # 3. Safe Backport cred.h & LSM Hook 4.4 (lsm_hook.c)
+          python3 - << 'EOF'
+          with open("include/linux/cred.h", "r") as f:
+              cred = f.read()
+          if "get_cred_rcu" not in cred:
+              idx = cred.rfind("#endif")
+              helper = "\nstatic inline const struct cred *get_cred_rcu(const struct cred *cred)\n{\n\tstruct cred *nonconst_cred = (struct cred *)cred;\n\tif (!cred)\n\t\treturn NULL;\n\tif (!atomic_inc_not_zero(&nonconst_cred->usage))\n\t\treturn NULL;\n\tvalidate_creds(cred);\n\treturn cred;\n}\n"
+              cred = cred[:idx] + helper + cred[idx:]
+              with open("include/linux/cred.h", "w") as f:
+                  f.write(cred)
+
+          with open("drivers/kernelsu/hook/lsm_hook.c", "r") as f:
+              code = f.read()
+          code = code.replace('struct hlist_head', 'struct list_head')
+          code = code.replace('hook->list.lsm = "ksu";', '')
+          code = code.replace('hook->list.list.pprev = &head->first;', 'list_add_tail_rcu(&hook->list.list, head);')
+          code = code.replace('hlist_del_rcu(&hook->list.list);', 'list_del_rcu(&hook->list.list);')
+          code = code.replace('hlist_del_rcu(&hook->list);', 'list_del_rcu(&hook->list);')
+          code = code.replace('hlist_add_tail_rcu(&hook->list.list, head);', 'list_add_tail_rcu(&hook->list.list, head);')
+          code = code.replace('hlist_add_tail_rcu(&hook->list, head);', 'list_add_tail_rcu(&hook->list, head);')
+          code = code.replace('slot = (void **)&hook->list.head->first;', 'slot = (void **)&hook->list.list.next;')
+          code = code.replace('slot = (void **)&hook->list.next;', 'slot = (void **)&hook->list.list.next;')
+          code = code.replace('hook->list.head', '(&hook->list.list)')
+          with open("drivers/kernelsu/hook/lsm_hook.c", "w") as f:
+              f.write(code)
+          EOF
 
       - name: Configure Defconfig for FinaSU
         run: |
@@ -60,3 +101,4 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             Image.gz-dtb
+
